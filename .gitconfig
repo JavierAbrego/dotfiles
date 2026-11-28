@@ -119,8 +119,6 @@
 	cmd = /Applications/Sourcetree.app/Contents/Resources/opendiff-w.sh \"$LOCAL\" \"$REMOTE\" -ancestor \"$BASE\" -merge \"$MERGED\"
 	trustExitCode = true
 [credential "https://github.com"]
-	helper = 
-	helper = !/usr/bin/gh auth git-credential
+	helper = "!f() { if [ \"$(uname)\" = Darwin ]; then gh=/opt/homebrew/bin/gh; else gh=/usr/bin/gh; fi; [ -x \"$gh\" ] && exec \"$gh\" auth git-credential \"$@\"; }; f"
 [credential "https://gist.github.com"]
-	helper = 
-	helper = !/usr/bin/gh auth git-credential
+	helper = "!f() { if [ \"$(uname)\" = Darwin ]; then gh=/opt/homebrew/bin/gh; else gh=/usr/bin/gh; fi; [ -x \"$gh\" ] && exec \"$gh\" auth git-credential \"$@\"; }; f"
