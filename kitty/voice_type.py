@@ -21,6 +21,7 @@ import array
 import json
 import os
 import queue
+import re
 import select
 import shutil
 import signal
@@ -29,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 import uuid
@@ -41,6 +43,8 @@ LOG_FILE = STATE_DIR / "log"
 CONFIG_PATH = Path.home() / ".transcribe" / "config.json"
 # Touched every 0.5 s while the screen reader plugin (screen_reader.py) plays audio.
 READER_SPEAKING = Path.home() / ".cache" / "kitty-reader" / "speaking"
+# PID of the running screen reader; SIGUSR1 tells it the user started talking.
+READER_PID = Path.home() / ".cache" / "kitty-reader" / "pid"
 FALLBACK_CONFIGS = [Path.home() / ".masterclass" / "config.json",
                     Path.home() / ".modelaisearch" / "config.json"]
 
@@ -55,6 +59,15 @@ DEFAULTS = {
     "voice_max_segment_seconds": 25,
     "voice_max_seconds": 600,      # safety stop if the second press never comes
     "voice_mute_while_reader_speaks": True,  # drop segments heard while the reader talks
+    # Barge-in: talking over the reader stops it. While it plays, only a voice
+    # this loud (RMS, fraction of full scale) for this long counts as the user,
+    # so the reader audio leaking from the speakers does not trigger it.
+    # Saying one of these as the last word of a phrase presses Enter after
+    # typing the rest ("haz el commit. Enter."). Compared without accents.
+    "voice_enter_words": ["enter", "intro"],
+    "voice_barge_in": True,
+    "voice_barge_in_threshold": 0.05,
+    "voice_barge_in_ms": 250,
     "request_timeout": 60,
 }
 RECORDING_COLOR = "#bf616a"
@@ -77,6 +90,28 @@ def reader_speaking() -> bool:
     try:
         return time.time() - READER_SPEAKING.stat().st_mtime < 1.5
     except OSError:
+        return False
+
+
+def split_enter(text: str, enter_words: list[str]) -> tuple[str, bool]:
+    """("Haz el commit. Enter.", ["enter"]) -> ("Haz el commit.", True).
+    Only the last word counts, so "enter" inside a sentence is just text."""
+    words = text.split()
+    if not words:
+        return text, False
+    last = unicodedata.normalize("NFKD", words[-1]).encode("ascii", "ignore").decode()
+    last = re.sub(r"[^\w]", "", last).lower()
+    if last not in {w.lower() for w in enter_words}:
+        return text, False
+    return " ".join(words[:-1]).rstrip(" ,;:"), True
+
+
+def interrupt_reader() -> bool:
+    """Tells the screen reader (if it runs) that the user started talking."""
+    try:
+        os.kill(int(READER_PID.read_text()), signal.SIGUSR1)
+        return True
+    except (OSError, ValueError):
         return False
 
 
@@ -119,10 +154,18 @@ class Kitty:
     def type_text(self, text: str) -> None:
         self.rc("send-text", f"--match=id:{self.window_id}", "--stdin", stdin=text)
 
+    def press_enter(self) -> None:
+        self.rc("send-key", f"--match=id:{self.window_id}", "enter")
+
     def recording(self, on: bool) -> None:
         color = RECORDING_COLOR if on else "NONE"
         self.rc("set-tab-color", f"--match=window_id:{self.window_id}",
                 f"active_bg={color}", f"inactive_bg={color}")
+        try:  # frame around the window: visible even with the tab bar hidden
+            import indicator
+            indicator.update(self.rc, self.window_id, dictation=on)
+        except Exception as e:  # noqa: BLE001 (the frame is cosmetic)
+            log(f"indicator failed: {e}")
 
 
 def notify(title: str, body: str) -> None:
@@ -177,8 +220,14 @@ class Segmenter:
 
     FRAME = SAMPLE_RATE * 30 // 1000  # 30 ms
 
-    def __init__(self, config: dict, emit):
+    def __init__(self, config: dict, emit, on_barge_in=None):
         self.emit = emit
+        self.on_barge_in = on_barge_in
+        self.barge_threshold = float(config["voice_barge_in_threshold"]) * 32768
+        self.barge_frames = max(1, int(float(config["voice_barge_in_ms"]) / 30))
+        self.reader_active = False  # set by the session before each feed
+        self.loud_run = 0
+        self.peak_while_reader = 0.0  # logged to tune voice_barge_in_threshold
         self.threshold = float(config["voice_threshold"]) * 32768
         self.pause_frames = int(float(config["voice_silence_seconds"]) * 1000 / 30)
         self.min_frames = int(float(config["voice_min_seconds"]) * 1000 / 30)
@@ -201,6 +250,21 @@ class Segmenter:
         samples = array.array("h", frame)
         rms = (sum(s * s for s in samples) / len(samples)) ** 0.5
         self.frames.append(frame)
+        if self.reader_active and self.on_barge_in:
+            self.peak_while_reader = max(self.peak_while_reader, rms / 32768)
+            self.loud_run = self.loud_run + 1 if rms >= self.barge_threshold else 0
+            if self.loud_run >= self.barge_frames:
+                # the user is talking over the reader: stop it and start a
+                # clean segment at the beginning of that loud run
+                self.on_barge_in()
+                keep = self.loud_run + self.preroll
+                self.frames = self.frames[-keep:]
+                self.voiced, self.silent_run, self.loud_run = self.loud_run, 0, 0
+                self.tainted = False
+                self.reader_active = False
+                return
+        else:
+            self.loud_run = 0
         if rms >= self.threshold:
             self.voiced += 1
             self.silent_run = 0
@@ -216,6 +280,10 @@ class Segmenter:
     def flush(self) -> None:
         if self.voiced >= 8 and not self.tainted:  # at least ~0.25 s of voice
             self.emit(b"".join(self.frames))
+        elif self.voiced:  # leave a trace: a lost phrase is otherwise invisible
+            why = "heard while the reader spoke" if self.tainted else "too little voice"
+            log(f"segment dropped ({why}): {len(self.frames) * 30 / 1000:.1f}s, "
+                f"{self.voiced * 30 / 1000:.2f}s voiced")
         self.frames, self.voiced, self.silent_run = [], 0, 0
         self.tainted = False
 
@@ -238,10 +306,18 @@ class Session:
         self.stop = threading.Event()
         self.failed = False
         self.count = 0
+        self.barge_cooldown = 0.0
 
     def sox_command(self) -> list[str]:
         return ["sox", "-q", "-d", "-c", "1", "-r", str(SAMPLE_RATE), "-b", "16",
                 "-e", "signed-integer", "-t", "raw", "-"]
+
+    def barge_in(self) -> None:
+        """The user talks over the reader: stop it, and for a moment ignore its
+        speaking flag (it lags by up to 1.5 s) so this segment is kept."""
+        self.barge_cooldown = time.monotonic() + 2.0
+        if interrupt_reader():
+            log("barge-in: reader interrupted")
 
     def emit(self, pcm: bytes) -> None:
         self.count += 1
@@ -259,8 +335,12 @@ class Session:
                 continue
             text = " ".join(text.split())
             log(f"{wav.name}: {len(text.split())} words")
+            text, enter = split_enter(text, self.config["voice_enter_words"])
             if text:
-                self.kitty.type_text(text + " ")
+                self.kitty.type_text(text if enter else text + " ")
+            if enter:
+                log("voice command: enter")
+                self.kitty.press_enter()
 
     def run(self) -> int:
         if not self.config["api_key"]:
@@ -275,21 +355,34 @@ class Session:
         sox = subprocess.Popen(self.sox_command(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         worker = threading.Thread(target=self.worker)
         worker.start()
-        segmenter = Segmenter(self.config, self.emit)
+        barge_in = bool(self.config["voice_barge_in"])
+        segmenter = Segmenter(self.config, self.emit, self.barge_in if barge_in else None)
+        if barge_in:
+            interrupt_reader()  # starting to dictate means the user wants to talk
         self.kitty.recording(True)
         log(f"recording into window {self.kitty.window_id}")
         deadline = time.monotonic() + float(self.config["voice_max_seconds"])
         fd = sox.stdout.fileno()
         mute_reader = bool(self.config["voice_mute_while_reader_speaks"])
         try:
+            kitty_pid = os.getppid()  # launched with exec: the parent is kitty
             while not self.stop.is_set() and time.monotonic() < deadline:
+                if os.getppid() != kitty_pid:  # kitty quit: never keep the mic
+                    log("kitty is gone, stopping")
+                    break
                 ready, _, _ = select.select([fd], [], [], 0.2)
                 if not ready:
                     continue
                 data = os.read(fd, 9600)
                 if not data:  # sox exited
                     break
-                if mute_reader and reader_speaking():
+                speaking = reader_speaking() and time.monotonic() > self.barge_cooldown
+                if speaking and not segmenter.reader_active:
+                    segmenter.peak_while_reader = 0.0
+                elif segmenter.reader_active and not speaking and segmenter.peak_while_reader:
+                    log(f"mic peak while the reader played: {segmenter.peak_while_reader:.3f}")
+                segmenter.reader_active = speaking
+                if mute_reader and speaking:
                     segmenter.tainted = True
                 segmenter.feed(data)
         finally:
