@@ -18,7 +18,7 @@ Claude skill (~/.claude/skills/tts/scripts/tts.py), sentence by sentence so the
 first words play while the rest is still being synthesized.
 
 While audio plays, the reader keeps touching ~/.cache/kitty-reader/speaking, so
-the dictation plugin (voice_type.py) can ignore what the microphone hears. When
+the dictation plugin (voice_type.py) can ignore what the microphone hears. SIGUSR2 (sent by voice_language.py) reloads the language. When
 the user starts talking, the dictation plugin sends SIGUSR1: the reader cuts the
 audio, drops the queue and skips the rest of the answers in progress (blocks
 under the same user message); the answer to the next question is read again.
@@ -169,19 +169,59 @@ def mark_code(line: str, code_colors: list[str]) -> str:
     return "".join(out)
 
 
-LETTER_NAMES = dict(zip("abcdefghijklmnopqrstuvwxyz",
-                        "a be ce de e efe ge hache i jota ka ele eme ene o pe cu erre ese te u uve "
-                        "uve-doble equis i-griega zeta".split()))
+# Spoken phrases per language family (the reader language, set by Speaker).
+# These are the words said aloud, so they are in each target language.
+LANGUAGE = "spanish"
+LETTER_NAMES = {"spanish": dict(zip(
+    "abcdefghijklmnopqrstuvwxyz",
+    "a be ce de e efe ge hache i jota ka ele eme ene o pe cu erre ese te u uve "
+    "uve-doble equis i-griega zeta".split()))}
 KEY_WORDS = {
-    "ctrl": "control", "control": "control", "cmd": "comando", "command": "comando",
-    "super": "comando", "opt": "opción", "option": "opción", "alt": "opción",
-    "shift": "shift", "fn": "efe ene", "enter": "enter", "return": "enter",
-    "esc": "escape", "escape": "escape", "space": "espacio", "tab": "tab",
-    "backspace": "borrar", "delete": "suprimir", "up": "flecha arriba",
-    "down": "flecha abajo", "left": "flecha izquierda", "right": "flecha derecha",
-    ",": "coma", ".": "punto", "/": "barra", ";": "punto y coma", "-": "menos",
-    "=": "igual", "[": "corchete", "]": "corchete", "`": "acento grave",
+    "spanish": {
+        "ctrl": "control", "control": "control", "cmd": "comando", "command": "comando",
+        "super": "comando", "opt": "opción", "option": "opción", "alt": "opción",
+        "shift": "shift", "fn": "efe ene", "enter": "enter", "return": "enter",
+        "esc": "escape", "escape": "escape", "space": "espacio", "tab": "tab",
+        "backspace": "borrar", "delete": "suprimir", "up": "flecha arriba",
+        "down": "flecha abajo", "left": "flecha izquierda", "right": "flecha derecha",
+        ",": "coma", ".": "punto", "/": "barra", ";": "punto y coma", "-": "menos",
+        "=": "igual", "[": "corchete", "]": "corchete", "`": "acento grave",
+    },
+    "english": {
+        "ctrl": "control", "control": "control", "cmd": "command", "command": "command",
+        "super": "command", "opt": "option", "option": "option", "alt": "option",
+        "shift": "shift", "fn": "function", "enter": "enter", "return": "return",
+        "esc": "escape", "escape": "escape", "space": "space", "tab": "tab",
+        "backspace": "backspace", "delete": "delete", "up": "up arrow",
+        "down": "down arrow", "left": "left arrow", "right": "right arrow",
+        ",": "comma", ".": "period", "/": "slash", ";": "semicolon", "-": "minus",
+        "=": "equals", "[": "bracket", "]": "bracket", "`": "backtick",
+    },
+    "french": {
+        "ctrl": "contrôle", "control": "contrôle", "cmd": "commande", "command": "commande",
+        "super": "commande", "opt": "option", "option": "option", "alt": "option",
+        "shift": "majuscule", "fn": "fonction", "enter": "entrée", "return": "entrée",
+        "esc": "échap", "escape": "échap", "space": "espace", "tab": "tabulation",
+        "backspace": "retour arrière", "delete": "supprimer", "up": "flèche haut",
+        "down": "flèche bas", "left": "flèche gauche", "right": "flèche droite",
+        ",": "virgule", ".": "point", "/": "barre oblique", ";": "point-virgule",
+        "-": "moins", "=": "égal", "[": "crochet", "]": "crochet", "`": "accent grave",
+    },
 }
+# (file in a folder, a folder, the home folder)
+PATH_PHRASES = {
+    "spanish": ("{name}, de la carpeta {folder}", "la carpeta {folder}", "la carpeta de inicio"),
+    "english": ("{name}, in the {folder} folder", "the {folder} folder", "the home folder"),
+    "french": ("{name}, dans le dossier {folder}", "le dossier {folder}", "le dossier personnel"),
+}
+
+
+def phrases(table: dict):
+    """The entry of a per-language table for the current language (English
+    when the language has none)."""
+    return table.get(LANGUAGE, table["english"]) if "english" in table else table.get(LANGUAGE, {})
+
+
 SHORTCUT = re.compile(r"^(?:(?:ctrl|control|cmd|command|opt|option|alt|shift|super|fn)\+)+\S+$",
                       re.IGNORECASE)
 PLAIN_PATH = re.compile(r"(?<![\w/])(?:~|\.{1,2})?/[\w.@+-]+(?:/[\w.@+-]+)*/?")
@@ -199,26 +239,30 @@ def humanize_path(path: str) -> str:
     is_dir = path.endswith("/")
     # "...", "…" or "~" are not names: keep only the parts with letters or digits
     parts = [p for p in path.strip("/").split("/") if re.search(r"\w", p)]
+    in_folder, folder, home = phrases(PATH_PHRASES)
     if not parts:
-        return "la carpeta de inicio" if path.startswith("~") else ""
+        return home if path.startswith("~") else ""
     last = parts[-1]
     if is_dir or not FILE_EXT.search(last):
-        return f"la carpeta {words_of(last)}"
+        return folder.format(folder=words_of(last))
     name = words_of(FILE_EXT.sub("", last)) or words_of(last)
     if len(parts) > 1:
-        return f"{name}, de la carpeta {words_of(parts[-2])}"
+        return in_folder.format(name=name, folder=words_of(parts[-2]))
     return name
 
 
 def humanize_shortcut(combo: str) -> str:
     keys = combo.split("+")
+    key_words, letters = phrases(KEY_WORDS), LETTER_NAMES.get(LANGUAGE, {})
     spoken = []
     for k in keys:
         low = k.lower()
-        if low in KEY_WORDS:
-            spoken.append(KEY_WORDS[low])
-        elif len(k) == 1 and low in LETTER_NAMES:
-            spoken.append(LETTER_NAMES[low])
+        if low in key_words:
+            spoken.append(key_words[low])
+        elif len(k) == 1 and low in letters:
+            spoken.append(letters[low])
+        elif len(k) == 1:
+            spoken.append(k.upper())  # "M": the voice says the letter name
         else:
             spoken.append(words_of(k))
     return " ".join(spoken)
@@ -393,7 +437,8 @@ def speakable(text: str) -> str:
         line = re.sub(r"(\*\*|__)", "", line)  # bold marks
         line = re.sub(r"(?<!\w)\*([^*]+)\*(?!\w)", r"\1", line)  # *italic*
         line = re.sub(r"\(\s*\)", "", line)  # parentheses left empty by a dropped span
-        line = verbalize_numbers(line)
+        if LANGUAGE == "spanish":  # number words are only written for Spanish
+            line = verbalize_numbers(line)
         line = re.sub(r"\s+([,.;:])", r"\1", re.sub(r"\s{2,}", " ", line)).strip()
         line = re.sub(r"\s+·\s+summary$", "", line)
         line = line.replace("->", ", ").replace("→", ", ")
@@ -522,6 +567,8 @@ class Speaker:
     def __init__(self, config: dict):
         self.tts = load_tts()
         self.language = self.tts.model_for(config["language"])
+        global LANGUAGE
+        LANGUAGE = self.tts.family(self.language)
         self.voice = self.tts.resolve_voice(config["voice"], self.language)
         self.ports = self.tts.ensure_pool(self.language)
         self.speed = float(config["speed"])
@@ -656,6 +703,9 @@ def run(window_id: str) -> int:
     # SIGUSR1 = "the user started talking" (sent by the dictation plugin)
     interrupted = threading.Event()
     signal.signal(signal.SIGUSR1, lambda *_: interrupted.set())
+    # SIGUSR2 = "the language changed" (sent by voice_language.py)
+    reload = threading.Event()
+    signal.signal(signal.SIGUSR2, lambda *_: reload.set())
     seen: set[str] = set()
     known_sources: set[str] = set()
     previous: dict[str, dict[str, str]] = {}
@@ -669,6 +719,12 @@ def run(window_id: str) -> int:
             if os.getppid() != kitty_pid:  # kitty quit: stop reading
                 log("kitty is gone, stopping")
                 break
+            if reload.is_set():
+                reload.clear()
+                speaker.stop()
+                config = load_config()
+                speaker = Speaker(config)  # new language: its own model and pool
+                log(f"language reloaded: {speaker.language}")
             if interrupted.is_set():
                 interrupted.clear()
                 speaker.interrupt()

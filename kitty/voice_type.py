@@ -64,7 +64,7 @@ DEFAULTS = {
     # so the reader audio leaking from the speakers does not trigger it.
     # Saying one of these as the last word of a phrase presses Enter after
     # typing the rest ("haz el commit. Enter."). Compared without accents.
-    "voice_enter_words": ["enter", "intro"],
+    "voice_enter_words": ["enter", "intro", "entree"],
     "voice_barge_in": True,
     "voice_barge_in_threshold": 0.05,
     "voice_barge_in_ms": 250,
@@ -326,6 +326,8 @@ class Session:
     def worker(self) -> None:
         """Transcribe segments in order and type them into the window."""
         while (wav := self.segments.get()) is not None:
+            # the language can change while dictating (voice_language.py)
+            self.config["language"] = load_config()["language"]
             try:
                 text = transcribe(self.config, wav)
             except RuntimeError as e:
