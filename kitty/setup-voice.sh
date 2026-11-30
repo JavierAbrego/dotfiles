@@ -1,0 +1,1 @@
+../dotfiles-personal/scripts/setup-voice.sh
