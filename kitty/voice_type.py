@@ -39,6 +39,8 @@ STATE_DIR = Path.home() / ".cache" / "kitty-voice"
 PID_FILE = STATE_DIR / "pid"
 LOG_FILE = STATE_DIR / "log"
 CONFIG_PATH = Path.home() / ".transcribe" / "config.json"
+# Touched every 0.5 s while the screen reader plugin (screen_reader.py) plays audio.
+READER_SPEAKING = Path.home() / ".cache" / "kitty-reader" / "speaking"
 FALLBACK_CONFIGS = [Path.home() / ".masterclass" / "config.json",
                     Path.home() / ".modelaisearch" / "config.json"]
 
@@ -52,6 +54,7 @@ DEFAULTS = {
     "voice_min_seconds": 2.5,      # shorter clips wait for the next pause (ASR needs context)
     "voice_max_segment_seconds": 25,
     "voice_max_seconds": 600,      # safety stop if the second press never comes
+    "voice_mute_while_reader_speaks": True,  # drop segments heard while the reader talks
     "request_timeout": 60,
 }
 RECORDING_COLOR = "#bf616a"
@@ -67,6 +70,14 @@ def log(msg: str) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     with LOG_FILE.open("a") as f:
         f.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+
+
+def reader_speaking() -> bool:
+    """True while the screen reader plays audio (it refreshes the flag every 0.5 s)."""
+    try:
+        return time.time() - READER_SPEAKING.stat().st_mtime < 1.5
+    except OSError:
+        return False
 
 
 def read_json(path: Path) -> dict:
@@ -174,6 +185,7 @@ class Segmenter:
         self.max_frames = int(float(config["voice_max_segment_seconds"]) * 1000 / 30)
         self.preroll = 10  # 0.3 s kept before the first voiced frame
         self.pending = b""
+        self.tainted = False  # the segment overlaps reader audio
         self.frames: list[bytes] = []
         self.voiced = 0
         self.silent_run = 0
@@ -202,9 +214,10 @@ class Segmenter:
             self.flush()
 
     def flush(self) -> None:
-        if self.voiced >= 8:  # at least ~0.25 s of voice
+        if self.voiced >= 8 and not self.tainted:  # at least ~0.25 s of voice
             self.emit(b"".join(self.frames))
         self.frames, self.voiced, self.silent_run = [], 0, 0
+        self.tainted = False
 
 
 def write_wav(path: Path, pcm: bytes) -> Path:
@@ -267,6 +280,7 @@ class Session:
         log(f"recording into window {self.kitty.window_id}")
         deadline = time.monotonic() + float(self.config["voice_max_seconds"])
         fd = sox.stdout.fileno()
+        mute_reader = bool(self.config["voice_mute_while_reader_speaks"])
         try:
             while not self.stop.is_set() and time.monotonic() < deadline:
                 ready, _, _ = select.select([fd], [], [], 0.2)
@@ -275,6 +289,8 @@ class Session:
                 data = os.read(fd, 9600)
                 if not data:  # sox exited
                     break
+                if mute_reader and reader_speaking():
+                    segmenter.tainted = True
                 segmenter.feed(data)
         finally:
             self.kitty.recording(False)
