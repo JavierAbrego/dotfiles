@@ -2,3 +2,4 @@
 .vim/swaps
 .DS_Store
 .gitconfig.lock
+__pycache__/
