@@ -5,6 +5,7 @@ kitty runs it on cmd+shift+m (see kitty.conf):
 
     voice_language.py next          # es -> en -> fr -> es
     voice_language.py set <code>    # es, en or fr
+    voice_language.py choose        # pick it in a macOS dialog (ctrl+shift+,)
 
 It writes the dictation language (~/.transcribe/config.json) and the reader
 language (~/.config/kitty-reader.json), tells a running reader to reload
@@ -75,10 +76,31 @@ def current_code() -> str:
     return "es"
 
 
+def applescript_str(text: str) -> str:
+    """An AppleScript string literal (it has no \\uXXXX escapes, so keep the
+    accents as they are)."""
+    return json.dumps(text, ensure_ascii=False)
+
+
 def notify(title: str, body: str) -> None:
     if sys.platform == "darwin":
-        script = f"display notification {json.dumps(body)} with title {json.dumps(title)}"
+        script = f"display notification {applescript_str(body)} with title {applescript_str(title)}"
         subprocess.run(["osascript", "-e", script], capture_output=True)
+
+
+def choose(current: str) -> str | None:
+    """Asks for the language in a native macOS list dialog, with the current
+    one selected. None when cancelled."""
+    names = [LANGUAGES[c][3] for c in ORDER]
+    script = (f"choose from list {{{', '.join(applescript_str(n) for n in names)}}} "
+              f"with title \"Voice language\" with prompt \"Dictation and reader language:\" "
+              f"default items {{{applescript_str(LANGUAGES[current][3])}}}")
+    # activate first so the dialog shows up in front of kitty
+    p = subprocess.run(["osascript", "-e", "tell application \"System Events\"",
+                        "-e", "activate", "-e", script, "-e", "end tell"],
+                       capture_output=True, text=True)
+    picked = p.stdout.strip()
+    return next((c for c in ORDER if LANGUAGES[c][3] == picked), None)
 
 
 def load_tts():
@@ -123,7 +145,7 @@ def stop_other_pools(tts, keep: str) -> None:
 
 
 def main() -> int:
-    if len(sys.argv) < 2 or sys.argv[1] not in ("next", "set"):
+    if len(sys.argv) < 2 or sys.argv[1] not in ("next", "set", "choose"):
         print(__doc__)
         return 2
     if sys.argv[1] == "set":
@@ -131,6 +153,10 @@ def main() -> int:
         if code not in LANGUAGES:
             print(f"unknown language {code!r}; use one of {', '.join(ORDER)}", file=sys.stderr)
             return 2
+    elif sys.argv[1] == "choose":
+        code = choose(current_code())
+        if code is None:  # cancelled
+            return 0
     else:
         code = ORDER[(ORDER.index(current_code()) + 1) % len(ORDER)]
     asr, tts_lang, announcement, name = LANGUAGES[code]
