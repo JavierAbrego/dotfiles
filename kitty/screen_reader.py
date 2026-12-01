@@ -56,7 +56,8 @@ SPEAKING_FLAG = STATE_DIR / "speaking"
 CONFIG_PATH = Path.home() / ".config" / "kitty-reader.json"
 TTS_SCRIPT = Path.home() / ".claude" / "skills" / "tts" / "scripts" / "tts.py"
 DEFAULTS = {"language": "spanish", "voice": None, "scope": "visible", "poll": 0.6, "speed": 1.5,
-            "code_colors": ["38;5;153"]}
+            # inline code color: 256-color inside tmux, truecolor in a bare kitty window
+            "code_colors": ["38;5;153", "38;2;177;185;249"]}
 READING_COLOR = "#ebcb8b"
 
 os.environ["PATH"] = os.pathsep.join(
@@ -140,8 +141,9 @@ def extract_blocks(lines: list[str]) -> list[tuple[str, bool, str | None]]:
 # Inline code: Claude Code drops the backticks and paints the span in its own
 # color. mark_code wraps those spans in these two control characters.
 CODE_START, CODE_END = "\x01", "\x02"
-SGR = re.compile(r"\x1b\[([0-9;]*)m")
-OTHER_ESCAPES = re.compile(r"\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9])")
+# kitty's get-text writes truecolor with colons (38:2:R:G:B), tmux with semicolons
+SGR = re.compile(r"\x1b\[([0-9;:]*)m")
+OTHER_ESCAPES = re.compile(r"\x1b(?:\[[0-9;:?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9])")
 
 
 def mark_code(line: str, code_colors: list[str]) -> str:
@@ -152,7 +154,7 @@ def mark_code(line: str, code_colors: list[str]) -> str:
     for m in SGR.finditer(line):
         out.append(OTHER_ESCAPES.sub("", line[pos:m.start()]))
         pos = m.end()
-        params = m.group(1)
+        params = re.sub(r";+", ";", m.group(1).replace(":", ";"))  # 38:2::R:G:B too
         if any(params == c or params.endswith(";" + c) or params.startswith(c + ";")
                for c in code_colors):
             now = True
@@ -497,6 +499,8 @@ class Screens:
         except ValueError:
             return []
         found = []
+        if not data:
+            log("kitten @ ls returned no windows")
         for os_window in data:
             for tab in os_window.get("tabs", []):
                 if not tab.get("is_active"):
@@ -739,6 +743,7 @@ def run(window_id: str) -> int:
                 if source not in known_sources:
                     # first look at this pane: what is already there is old
                     known_sources.add(source)
+                    log(f"watching {source}: {len(lines)} lines, {len(blocks)} blocks")
                     seen.update(block_key(t) for t, _, _ in blocks)
                     continue
                 current = {}
