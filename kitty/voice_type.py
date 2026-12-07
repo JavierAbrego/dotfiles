@@ -424,6 +424,18 @@ def main() -> int:
     pid = running_pid()
     if pid:
         os.kill(pid, signal.SIGTERM)
+        # a session stuck in shutdown (e.g. waiting on the ASR after kitty
+        # restarted) would keep the pid file forever and swallow every toggle
+        for _ in range(50):
+            time.sleep(0.1)
+            if running_pid() != pid:
+                return 0
+        log(f"session {pid} ignored SIGTERM, killing it")
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        PID_FILE.unlink(missing_ok=True)
         return 0
     if sys.argv[1] == "stop":
         return 0
